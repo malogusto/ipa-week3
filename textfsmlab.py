@@ -138,5 +138,50 @@ def configure_interface_descriptions():
             print(f"[{dev_name}] Failed: {e}\n")
 
 
+def verify_interface_descriptions():
+    """New feature: re-reads descriptions from each device via TextFSM and
+    compares them against topology_descriptions, returning a dict of
+    mismatches per device so drift can be caught after configuration."""
+    mismatches = {}
+
+    for dev_name, dev_params in DEVICES.items():
+        expected = topology_descriptions.get(dev_name, {})
+        if not expected:
+            continue
+
+        dev_mismatches = {}
+        try:
+            net_connect = ConnectHandler(**dev_params)
+            intf_data = net_connect.send_command("show interfaces", use_textfsm=True)
+            net_connect.disconnect()
+
+            actual_desc = {}
+            if isinstance(intf_data, list):
+                for intf in intf_data:
+                    raw_name = intf.get("interface", "")
+                    actual_desc[raw_name] = intf.get("description", "")
+
+            for intf, expected_desc in expected.items():
+                actual = actual_desc.get(intf, "")
+                if expected_desc not in actual:
+                    dev_mismatches[intf] = {"expected": expected_desc, "actual": actual}
+
+        except Exception as e:
+            dev_mismatches["error"] = str(e)
+
+        if dev_mismatches:
+            mismatches[dev_name] = dev_mismatches
+
+    if mismatches:
+        print("Description mismatches found:")
+        for dev_name, issues in mismatches.items():
+            print(f"  {dev_name}: {issues}")
+    else:
+        print("All interface descriptions verified successfully.")
+
+    return mismatches
+
+
 if __name__ == "__main__":
     configure_interface_descriptions()
+    verify_interface_descriptions()
