@@ -1,78 +1,44 @@
 from netmiko import ConnectHandler
 
-# Define credentials and device information
-# Adjust IP addresses according to your management network topology
 devices = {
     "S1": {
         "device_type": "cisco_ios",
-        "host": "172.31.38.3",  # Management IP of S1
+        "host": "172.31.38.3",
         "username": "admin",
-        "password": "cisco",  # Or SSH key parameters if configured
+        "password": "cisco",
     },
     "R1": {
         "device_type": "cisco_ios",
-        "host": "172.31.38.4",   # Management IP of R1
+        "host": "172.31.38.4",
         "username": "admin",
         "password": "cisco",
     },
     "R2": {
         "device_type": "cisco_ios",
-        "host": "172.31.38.5",   # Management IP of R2
+        "host": "172.31.38.5",
         "username": "admin",
         "password": "cisco",
     },
 }
 
-# --- Configuration Command Lists ---
-
-# 1. S1: VLAN 101 Configuration
+# --- 1. S1: แยก VLAN 101 และจัดพอร์ตให้อยู่คนละ L2 Domain กับ Management (VLAN 99) ---
 s1_commands = [
     "vlan 101",
     "name CONTROL_DATA_PLANE",
     "exit",
-]
-
-# 2. R1: OSPF & Management ACL
-r1_commands = [
-    # OSPF Configuration (Control/Data plane & Loopbacks in Area 0)
-    "router ospf 1",
-    "network 0.0.0.0 255.255.255.255 area 0",
+    # ย้าย Gi0/1 (ไป R2 Gi0/2) เข้า VLAN 101
+    "interface GigabitEthernet0/1",
+    "switchport mode access",
+    "switchport access vlan 101",
+    "no shutdown",
     "exit",
-    # Access Control: Allow SSH/Telnet only from Mgmt Plane & Lab306
-    "ip access-list standard MGMT_ACCESS",
-    "permit 10.0.0.0 0.255.255.255",     # Example Management Plane subnet
-    "permit 192.168.306.0 0.0.0.255",   # Example Lab306 network
-    "deny any log",
+    # ย้าย Gi1/1 (ไป ubuntu-server-2) เข้า VLAN 101
+    "interface GigabitEthernet1/1",
+    "switchport mode access",
+    "switchport access vlan 101",
+    "no shutdown",
     "exit",
-    "line vty 0 15",
-    "access-class MGMT_ACCESS in",
-    "transport input ssh telnet",
-    "exit",
-]
-
-# 3. R2: OSPF, Default Route Origination, PAT, & Management ACL
-r2_commands = [
-    # OSPF Configuration
-    "router ospf 1",
-    "network 0.0.0.0 255.255.255.255 area 0",
-    # Exclude interface G0/3 from OSPF Area 0
-    "no network 10.0.3.0 0.0.0.255 area 0",  # Replace with G0/3 network IP
-    # Advertise default route to OSPF
-    "default-information originate",
-    "exit",
-    # NAT / PAT Configuration toward NAT Cloud (G0/3 assumed outside)
-    "interface GigabitEthernet0/3",
-    "ip nat outside",
-    "exit",
-    "interface GigabitEthernet0/0",  # Control/Data plane interface
-    "ip nat inside",
-    "exit",
-    # PAT Access List
-    "ip access-list standard PAT_ACL",
-    "permit 100.64.0.0 0.0.255.255", # Subnet of internal hosts/guests
-    "exit",
-    "ip nat inside source list PAT_ACL interface GigabitEthernet0/3 overload",
-    # Access Control: Allow SSH/Telnet only from Mgmt Plane & Lab306
+    # Restricted Management VTY Access
     "ip access-list standard MGMT_ACCESS",
     "permit 10.0.0.0 0.255.255.255",
     "permit 192.168.306.0 0.0.0.255",
@@ -84,8 +50,64 @@ r2_commands = [
     "exit",
 ]
 
-# Apply S1 Management ACL restriction
-s1_acl_commands = [
+# --- 2. R1: OSPF & Management ACL ---
+r1_commands = [
+    "router ospf 1 vrf control-data",
+    "network 0.0.0.0 255.255.255.255 area 0",
+    "exit",
+    "ip access-list standard MGMT_ACCESS",
+    "permit 10.0.0.0 0.255.255.255",
+    "permit 192.168.306.0 0.0.0.255",
+    "deny any log",
+    "exit",
+    "line vty 0 15",
+    "access-class MGMT_ACCESS in",
+    "transport input ssh telnet",
+    "exit",
+]
+
+# --- 3. R2: NAT, OSPF, Control/Data Route & บล็อก Ping ไปยัง Management ---
+r2_commands = [
+    # Interface Interfaces ภายใน VRF control-data
+    "interface GigabitEthernet0/1",
+    "ip nat inside",
+    "exit",
+    "interface GigabitEthernet0/2",
+    "ip nat inside",
+    "exit",
+    # Interface ขาออกไปยัง NAT Cloud
+    "interface GigabitEthernet0/3",
+    "vrf forwarding control-data",
+    "ip address dhcp",
+    "ip nat outside",
+    "no shutdown",
+    "exit",
+    # OSPF ใน VRF control-data
+    "router ospf 1 vrf control-data",
+    "network 0.0.0.0 255.255.255.255 area 0",
+    "default-information originate",
+    "exit",
+    # Static Default Route ชี้ออก Gi0/3
+    "ip route vrf control-data 0.0.0.0 0.0.0.0 GigabitEthernet0/3",
+    # NAT Access List
+    "ip access-list standard PAT_ACL",
+    "permit 100.64.0.0 0.0.255.255",
+    "permit 192.168.0.0 0.0.255.255",
+    "exit",
+    "ip nat inside source list PAT_ACL interface GigabitEthernet0/3 vrf control-data overload",
+
+    "ip access-list extended BLOCK_MGMT_PLANE",
+    "deny ip any 172.31.38.0 0.0.0.255",
+    "permit ip any any",
+    "exit",
+    # นำ ACL ไปติดขาเข้าของ Interface Control/Data
+    "interface GigabitEthernet0/1",
+    "ip access-group BLOCK_MGMT_PLANE in",
+    "exit",
+    "interface GigabitEthernet0/2",
+    "ip access-group BLOCK_MGMT_PLANE in",
+    "exit",
+    # Management Line Control
     "ip access-list standard MGMT_ACCESS",
     "permit 10.0.0.0 0.255.255.255",
     "permit 192.168.306.0 0.0.0.255",
@@ -99,25 +121,33 @@ s1_acl_commands = [
 
 
 def apply_configs():
-    # Push S1 Configs
-    print("[+] Configuring S1...")
-    with ConnectHandler(**devices["S1"]) as net_connect:
-        net_connect.send_config_set(s1_commands + s1_acl_commands)
-        net_connect.save_config()
+    print("[+] Applying S1 Configuration...")
+    try:
+        with ConnectHandler(**devices["S1"]) as net_connect:
+            net_connect.send_config_set(s1_commands)
+            net_connect.save_config()
+            print("[✔] S1 Done!")
+    except Exception as e:
+        print(f"[✘] S1 Error: {e}")
 
-    # Push R1 Configs
-    print("[+] Configuring R1...")
-    with ConnectHandler(**devices["R1"]) as net_connect:
-        net_connect.send_config_set(r1_commands)
-        net_connect.save_config()
+    print("[+] Applying R1 Configuration...")
+    try:
+        with ConnectHandler(**devices["R1"]) as net_connect:
+            net_connect.send_config_set(r1_commands)
+            net_connect.save_config()
+            print("[✔] R1 Done!")
+    except Exception as e:
+        print(f"[✘] R1 Error: {e}")
 
-    # Push R2 Configs
-    print("[+] Configuring R2...")
-    with ConnectHandler(**devices["R2"]) as net_connect:
-        net_connect.send_config_set(r2_commands)
-        net_connect.save_config()
-
-    print("[✔] All device configurations successfully applied!")
+    print("[+] Applying R2 Configuration...")
+    try:
+        with ConnectHandler(**devices["R2"]) as net_connect:
+            net_connect.send_config_set(r2_commands)
+            net_connect.send_command("clear ip nat translation *")
+            net_connect.save_config()
+            print("[✔] R2 Done!")
+    except Exception as e:
+        print(f"[✘] R2 Error: {e}")
 
 
 if __name__ == "__main__":
