@@ -66,3 +66,37 @@ def test_s1_descriptions():
     actual = get_actual_descriptions(DEVICES["S1"])
     assert "Connect to G0/2 of R2" in actual.get("GigabitEthernet0/1", "")
     assert "Connect to PC" in actual.get("GigabitEthernet1/1", "")
+
+
+@pytest.mark.parametrize(
+    "device_name,expected_interfaces",
+    [
+        ("R1", ["GigabitEthernet0/1", "GigabitEthernet0/2"]),
+        ("R2", ["GigabitEthernet0/1", "GigabitEthernet0/2", "GigabitEthernet0/3"]),
+        ("S1", ["GigabitEthernet0/1", "GigabitEthernet1/1"]),
+    ],
+)
+def test_interfaces_are_up(device_name, expected_interfaces):
+    """New feature: verify the configured interfaces are up/up (line protocol
+    up), so a description can be trusted to reflect a live link and not a
+    stale/disconnected port."""
+    with ConnectHandler(**DEVICES[device_name]) as net_connect:
+        intf_data = net_connect.send_command("show interfaces", use_textfsm=True)
+
+    status_by_intf = {}
+    if isinstance(intf_data, list):
+        for intf in intf_data:
+            raw_name = intf.get("interface", "")
+            status_by_intf[normalize_intf(raw_name)] = {
+                "link_status": intf.get("link_status", ""),
+                "protocol_status": intf.get("protocol_status", ""),
+            }
+
+    for intf_name in expected_interfaces:
+        status = status_by_intf.get(normalize_intf(intf_name), {})
+        assert status.get("link_status", "").lower() == "up", (
+            f"{device_name} {intf_name} link is not up: {status}"
+        )
+        assert status.get("protocol_status", "").lower() == "up", (
+            f"{device_name} {intf_name} protocol is not up: {status}"
+        )
