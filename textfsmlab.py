@@ -1,93 +1,142 @@
 import os
 from netmiko import ConnectHandler
 
-# กำหนดตัวแปรสภาพแวดล้อมให้ Netmiko ค้นหา ntc-templates เจออย่างถูกต้อง
-os.environ["NET_TEXTFSM"] = os.path.join(os.path.dirname(__file__), "ntc-templates/templates")
+key_path = os.path.expanduser("C:/Users/LAB308_XX/Desktop/ipa-week3-key/ssh-open")
+ssh_args = {"disabled_algorithms": dict(pubkeys=["rsa-sha2-256", "rsa-sha2-512"])}
 
+# Exported as DEVICES in UPPERCASE for Pytest compatibility
 DEVICES = {
-    "S1": {
-        "device_type": "cisco_ios",
-        "host": "172.31.38.3",
-        "username": "admin",
-        "password": "cisco",
-    },
     "R1": {
         "device_type": "cisco_ios",
         "host": "172.31.38.4",
         "username": "admin",
-        "password": "cisco",
+        "use_keys": True,
+        "key_file": key_path,
+        **ssh_args,
     },
     "R2": {
         "device_type": "cisco_ios",
         "host": "172.31.38.5",
         "username": "admin",
-        "password": "cisco",
+        "use_keys": True,
+        "key_file": key_path,
+        **ssh_args,
+    },
+    "S1": {
+        "device_type": "cisco_ios",
+        "host": "172.31.38.3",
+        "username": "admin",
+        "use_keys": True,
+        "key_file": key_path,
+        **ssh_args,
+    },
+}
+
+topology_descriptions = {
+    "R1": {
+        "GigabitEthernet0/1": "Connect to PC",
+        "GigabitEthernet0/2": "Connect to G0/1 of R2",
+    },
+    "R2": {
+        "GigabitEthernet0/1": "Connect to G0/2 of R1",
+        "GigabitEthernet0/2": "Connect to G0/1 of S1",
+        "GigabitEthernet0/3": "Connect to WAN",
+    },
+    "S1": {
+        "GigabitEthernet0/1": "Connect to G0/2 of R2",
+        "GigabitEthernet1/1": "Connect to PC",
     },
 }
 
 
-def build_descriptions_for_device(dev_name, net_connect):
-    """ดึงข้อมูล CDP และคืนค่า Dict คู่พอร์ตกับ Description ตามเงื่อนไขโจทย์"""
-    descriptions = {}
+def build_short_intf(intf_name):
+    if not intf_name:
+        return ""
+    return (
+        intf_name.replace("GigabitEthernet", "G")
+        .replace("FastEthernet", "Fa")
+        .replace("Ethernet", "Eth")
+    )
 
-    # 1. อ่านข้อมูล CDP Neighbor ผ่าน TextFSM
-    try:
-        cdp_neighbors = net_connect.send_command("show cdp neighbor", use_textfsm=True)
-    except Exception:
-        cdp_neighbors = []
 
-    # แปลงข้อมูลจาก CDP
-    if isinstance(cdp_neighbors, list):
-        for neighbor in cdp_neighbors:
-            local_intf = neighbor.get("local_interface", "")
-            remote_dev = neighbor.get("neighbor", "").split(".")[0]  # ดึงเฉพาะชื่อ Host Host
-            remote_intf = neighbor.get("neighbor_interface", "")
-
-            # แปลงชื่อ Interface ให้เป็นตัวย่อแบบสั้น เช่น GigabitEthernet0/2 -> G0/2
-            short_remote_intf = remote_intf.replace("GigabitEthernet", "G").replace("FastEthernet", "F")
-            descriptions[local_intf] = f"Connect to {short_remote_intf} of {remote_dev}"
-
-    # 2. Apply Custom Exception Rules ตามโจทย์
-    if dev_name == "S1":
-        # พอร์ต Gi1/1 ต่อกับ PC/Server
-        descriptions["GigabitEthernet1/1"] = "Connect to PC"
-    elif dev_name == "R2":
-        # พอร์ต Gi0/3 เป็น WAN/DHCP Client
-        descriptions["GigabitEthernet0/3"] = "Connect to WAN"
-
-    return descriptions
+def normalize_intf(intf_name):
+    if not intf_name:
+        return ""
+    return (
+        intf_name.lower()
+        .replace("gigabitethernet", "g")
+        .replace("fastethernet", "fa")
+        .replace("ethernet", "eth")
+        .replace("gi", "g")
+    )
 
 
 def configure_interface_descriptions():
-    """ฟังก์ชันสั่ง คอนฟิก Description ไปยังอุปกรณ์ทุกตัว"""
-    results = {}
-    for dev_name, conn in DEVICES.items():
+    for dev_name, dev_params in DEVICES.items():
+        print(f"--- Configuring Descriptions on {dev_name} ---")
         try:
-            with ConnectHandler(**conn) as net_connect:
-                desc_map = build_descriptions_for_device(dev_name, net_connect)
-                
-                config_cmds = []
-                for intf, desc in desc_map.items():
-                    config_cmds.extend([
-                        f"interface {intf}",
-                        f"description {desc}",
-                        "exit"
-                    ])
+            net_connect = ConnectHandler(**dev_params)
 
-                if config_cmds:
-                    net_connect.send_config_set(config_cmds)
-                    net_connect.save_config()
+            # Enable CDP on device
+            net_connect.send_config_set(["cdp run"])
 
-                # เก็บข้อมูลคำอธิบายพอร์ตปัจจุบันเพื่อใช้อ้างอิงสอบทาน
-                results[dev_name] = desc_map
+            # Gather neighbor info using TextFSM
+            cdp_neighbors = net_connect.send_command(
+                "show cdp neighbors", use_textfsm=True
+            )
+
+            config_commands = []
+            configured_ports = set()
+
+            if isinstance(cdp_neighbors, list) and len(cdp_neighbors) > 0:
+                for neighbor in cdp_neighbors:
+                    local_intf = neighbor.get("local_interface")
+                    raw_remote_dev = (
+                        neighbor.get("neighbor")
+                        or neighbor.get("destination_host")
+                        or neighbor.get("device_id")
+                        or ""
+                    )
+                    raw_remote_intf = (
+                        neighbor.get("neighbor_interface")
+                        or neighbor.get("remote_port")
+                        or ""
+                    )
+
+                    if local_intf and raw_remote_dev:
+                        remote_dev = raw_remote_dev.split(".")[0]
+                        remote_intf = build_short_intf(raw_remote_intf)
+
+                        desc = f"Connect to {remote_intf} of {remote_dev}"
+                        config_commands.extend(
+                            [
+                                f"interface {local_intf}",
+                                f" description {desc}",
+                                "exit",
+                            ]
+                        )
+                        configured_ports.add(normalize_intf(local_intf))
+
+            # Fallback to topology mapping for unconfigured ports (like PCs or WAN)
+            if dev_name in topology_descriptions:
+                for intf, desc in topology_descriptions[dev_name].items():
+                    if normalize_intf(intf) not in configured_ports:
+                        config_commands.extend(
+                            [f"interface {intf}", f" description {desc}", "exit"]
+                        )
+
+            # Send configurations
+            if config_commands:
+                output = net_connect.send_config_set(config_commands)
+                print(f"[{dev_name}] Configured Successfully!\n{output}\n")
+            else:
+                print(f"[{dev_name}] No configuration needed.\n")
+
+            net_connect.disconnect()
+
         except Exception as e:
-            print(f"Error configuring {dev_name}: {e}")
-            
-    return results
+            print(f"[{dev_name}] Failed: {e}\n")
 
 
 if __name__ == "__main__":
-    print("[+] Applying Interface Descriptions using TextFSM & CDP...")
-    res = configure_interface_descriptions()
-    print("[✔] Done! Configured descriptions:")
-    print(res)
+    configure_interface_descriptions()
